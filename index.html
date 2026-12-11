@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="sl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Where to? · trip planner</title>
+  <meta name="description" content="Povej, kdaj si prost in kaj imaš rad: majhen jezikovni model v tvojem brskalniku poišče resnične možnosti za izlet.">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='13' fill='%234f8a87'/><circle cx='16' cy='16' r='5' fill='white'/></svg>">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@6.19.0/dist/maplibre-gl.css">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div id="map" aria-label="Zemljevid"></div>
+
+  <aside class="panel" id="panel">
+    <header class="head">
+      <div class="brand"><span class="dot"></span><h1 data-t="title">Where to?</h1></div>
+      <div class="lang" role="group" aria-label="Jezik / Language">
+        <button data-lang="sl" class="on">SL</button><button data-lang="en">EN</button>
+      </div>
+    </header>
+    <p class="lead" data-t="lead">Povej, kdaj si prost in kaj imaš rad. Majhen model v tvojem brskalniku poišče resnične možnosti: leti, vlaki, ceste, vreme in zanimivosti.</p>
+
+    <section class="card model" id="modelCard">
+      <div class="row">
+        <div>
+          <div class="label" data-t="modelTitle">Model v brskalniku</div>
+          <div class="muted small" id="modelStatus" data-t="modelIdle">Za Chrome ali Edge na računalniku. Prvič se prenese ≈ 440 MB (priporočam Wi-Fi), nato je shranjeno v brskalniku. Iskanje traja 30–90 s.</div>
+        </div>
+        <button class="btn ghost" id="loadBtn" data-t="load">Naloži</button>
+      </div>
+      <div class="bar" id="bar" hidden><span id="barFill"></span></div>
+    </section>
+
+    <form class="card form" id="form" autocomplete="off">
+      <label class="field"><span data-t="from">Od kod</span>
+        <input id="origin" value="Ljubljana" required></label>
+      <div class="two">
+        <label class="field"><span data-t="start">Od</span><input type="date" id="start" required></label>
+        <label class="field"><span data-t="end">Do</span><input type="date" id="end" required></label>
+      </div>
+      <div class="field"><span data-t="interests">Rad/a imam</span><div class="chips" id="interests"></div></div>
+      <div class="field"><span data-t="weather">Vreme, ki si ga želim</span><div class="chips" id="weather"></div></div>
+      <div class="two">
+        <label class="field"><span data-t="people">Oseb</span><input type="number" id="people" min="1" max="9" value="1"></label>
+        <label class="toggle"><input type="checkbox" id="road"><span data-t="road">Potovanje z avtom</span></label>
+      </div>
+      <button class="btn primary" id="go" type="submit" disabled data-t="go">Poišči možnosti</button>
+    </form>
+
+    <section class="chat" id="chat" aria-live="polite"></section>
+
+    <form class="ask" id="ask" hidden>
+      <input id="askInput" data-tp="askPh" placeholder="Še kaj? npr. »kako pridem tja z vlakom?«">
+      <button class="btn primary" data-t="send">Pošlji</button>
+    </form>
+
+    <footer class="foot small muted">
+      <span data-t="foot">Vse teče na tvoji napravi; ničesar ne shranjujemo in ničesar ne rezerviramo. Podatki: OpenStreetMap, Wikidata, Wikivoyage, Open-Meteo, Transitous, OSRM, Kiwi.com. Zemljevid: OpenFreeMap.</span>
+    </footer>
+  </aside>
+
+  <div class="toast" id="toast" hidden></div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

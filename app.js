@@ -1,0 +1,309 @@
+// Where to? A trip planner that runs entirely in the visitor's browser, with no server of its own:
+//  - the fine-tuned Qwen3.5-0.8B (WebLLM + WebGPU) orchestrates: it picks the tool and its arguments, or asks;
+//  - the travel code in Python (Pyodide, py.zip) runs the tools against the public data services, applies the
+//    rules (dates, argument repairs, guards, fact check) and writes the answers with the training templates.
+// Prompts are rendered with the model's own chat template (identical to training, checked character by
+// character); tool calls are read the way vLLM's qwen3_coder parser reads them.
+import * as webllm from "https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/+esm";
+import { Template } from "https://cdn.jsdelivr.net/npm/@huggingface/jinja@0.5.13/+esm";
+import { marked } from "https://cdn.jsdelivr.net/npm/marked@18.3.0/+esm";
+import DOMPurify from "https://cdn.jsdelivr.net/npm/dompurify@3.5.0/+esm";
+import * as maplibregl from "https://cdn.jsdelivr.net/npm/maplibre-gl@6.19.0/dist/maplibre-gl.mjs";
+import { loadPyodide } from "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pyodide.mjs";
+import { CONFIG } from "./config.js";
+
+const $ = (id) => document.getElementById(id);
+const MAX_STEPS = 8;
+
+// ---------- texts ----------
+const T = {
+  sl: {
+    title: "Where to?", lead: "Povej, kdaj si prost in kaj imaš rad. Majhen model v tvojem brskalniku poišče resnične možnosti: leti, vlaki, ceste, vreme in zanimivosti.",
+    modelTitle: "Model v brskalniku", modelIdle: "Za Chrome ali Edge na računalniku. Prvič se prenese ≈ 440 MB (priporočam Wi-Fi), nato je shranjeno v brskalniku. Iskanje traja 30–90 s.", load: "Naloži",
+    preparing: "Pripravljam …",
+    loading: "Nalagam model …", ready: "Model je pripravljen.", noGpu: "Ta brskalnik nima WebGPU. Uporabi Chrome ali Edge na računalniku.",
+    from: "Od kod", start: "Od", end: "Do", interests: "Rad/a imam", weather: "Vreme, ki si ga želiš (neobvezno; če ti je vseeno, ne izberi ničesar)", people: "Oseb",
+    road: "Potovanje z avtom", go: "Poišči možnosti", send: "Pošlji", askPh: "Še kaj? npr. »kako pridem tja z vlakom?«",
+    foot: "Vse teče na tvoji napravi; ničesar ne shranjujemo in ničesar ne rezerviramo. Podatki: OpenStreetMap, Wikidata, Wikivoyage, Open-Meteo, Transitous, OSRM, Kiwi.com. Zemljevid: OpenFreeMap.",
+    thinking: "razmišljam …", tool: {
+      "travel__discover_trips": "iščem izlete (leti, vlaki, ceste, vreme, zanimivosti) …",
+      "transit__find_connections": "preverjam vozne rede …", "kiwi__search-flight": "iščem lete …",
+      "travel__weather": "preverjam vreme …", "travel__best_time_to_visit": "preverjam podnebje …",
+      "travel__plan_road_trip": "računam pot z avtom …" },
+    stays: "nastanitev", outdoor: "pohodniški zemljevid", error: "Nekaj je šlo narobe:",
+  },
+  en: {
+    title: "Where to?", lead: "Tell me when you're free and what you like. A small model in your browser finds real options: flights, trains, roads, weather and places.",
+    modelTitle: "Model in your browser", modelIdle: "For Chrome or Edge on a computer. The first visit downloads ≈ 440 MB (Wi-Fi recommended), then it stays in the browser. A search takes 30–90 s.", load: "Load",
+    preparing: "Preparing …",
+    loading: "Loading the model …", ready: "The model is ready.", noGpu: "This browser has no WebGPU. Please use Chrome or Edge on a computer.",
+    from: "From", start: "From", end: "To", interests: "I like", weather: "Weather you'd like (optional; if you don't mind, choose nothing)", people: "People",
+    road: "Road trip", go: "Find options", send: "Send", askPh: "Anything else? e.g. “how do I get there by train?”",
+    foot: "Everything runs on your device; nothing is stored and nothing is booked. Data: OpenStreetMap, Wikidata, Wikivoyage, Open-Meteo, Transitous, OSRM, Kiwi.com. Map: OpenFreeMap.",
+    thinking: "thinking …", tool: {
+      "travel__discover_trips": "finding trips (flights, trains, roads, weather, places) …",
+      "transit__find_connections": "checking timetables …", "kiwi__search-flight": "searching flights …",
+      "travel__weather": "checking the weather …", "travel__best_time_to_visit": "checking the climate …",
+      "travel__plan_road_trip": "planning the drive …" },
+    stays: "stays", outdoor: "outdoor map", error: "Something went wrong:",
+  },
+};
+// interest key -> [sl label, en label]; weather value -> [sl label, en label, sl words, en words] (as in training)
+const INTERESTS = {
+  galleries: ["galerije", "galleries"], museums: ["muzeji", "museums"], culture: ["gradovi in zgodovina", "castles & history"],
+  food: ["dobra hrana", "good food"], wine: ["vino", "wine"], hiking: ["pohodništvo", "hiking"], nature: ["narava", "nature"],
+  caves: ["jame", "caves"], beach: ["plaža", "beach"], wellness: ["toplice", "spa"], skiing: ["smučanje", "skiing"],
+  climbing: ["plezanje", "climbing"], nightlife: ["nočno življenje", "nightlife"], water: ["vodni športi", "kayaking"],
+};
+// weather WISHES (filters): "it doesn't matter" = choose nothing
+const WEATHER = {
+  sunny: ["sončno", "sunny", "sončno vreme", "sunny weather"], warm: ["toplo", "warm", "toplo vreme", "warm weather"],
+  hot: ["vroče", "hot", "nekje vroče", "somewhere hot"], dry: ["suho", "dry", "suho vreme", "dry weather"],
+  rain: ["deževno", "rainy", "deževno vreme", "rainy weather"], drizzle: ["pršenje", "drizzle", "pršenje", "drizzle"],
+  storm: ["nevihte", "storms", "nevihtno vreme", "stormy weather"], snow: ["sneg", "snow", "sneg", "snow"],
+  cold: ["mrzlo", "cold", "mrzlo vreme", "cold weather"], frost: ["zmrzal", "frost", "zmrzal", "frost"],
+};
+const MONTHS = { sl: ["januarja", "februarja", "marca", "aprila", "maja", "junija", "julija", "avgusta", "septembra", "oktobra", "novembra", "decembra"],
+  en: ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"] };
+
+let lang = (navigator.language || "sl").startsWith("sl") ? "sl" : "en";
+let cfg, tmpl, engine, api, messages = [], busy = false, callId = 0;
+const markers = [];
+
+// ---------- UI basics ----------
+function applyLang() {
+  document.documentElement.lang = lang;
+  document.querySelectorAll("[data-t]").forEach((el) => { const v = T[lang][el.dataset.t]; if (typeof v === "string") el.textContent = v; });
+  document.querySelectorAll("[data-tp]").forEach((el) => { el.placeholder = T[lang][el.dataset.tp]; });
+  document.querySelectorAll(".lang button").forEach((b) => b.classList.toggle("on", b.dataset.lang === lang));
+  renderChips();
+}
+function renderChips() {
+  for (const [id, table] of [["interests", INTERESTS], ["weather", WEATHER]]) {
+    const box = $(id), on = new Set([...box.querySelectorAll('[aria-pressed="true"]')].map((b) => b.dataset.k));
+    box.innerHTML = "";
+    for (const [k, labels] of Object.entries(table)) {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "chip"; b.dataset.k = k; b.textContent = labels[lang === "sl" ? 0 : 1];
+      b.setAttribute("aria-pressed", on.has(k) ? "true" : "false");
+      b.onclick = () => b.setAttribute("aria-pressed", b.getAttribute("aria-pressed") === "true" ? "false" : "true");
+      box.appendChild(b);
+    }
+  }
+}
+function toast(text, ms = 6000) { const t = $("toast"); t.textContent = text; t.hidden = false; clearTimeout(t._h); t._h = setTimeout(() => (t.hidden = true), ms); }
+function addMsg(cls, html) {
+  const d = document.createElement("div"); d.className = `msg ${cls}`; d.innerHTML = html; $("chat").appendChild(d);
+  d.scrollIntoView({ behavior: "smooth", block: "end" }); return d;
+}
+const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const md = (s) => DOMPurify.sanitize(marked.parse(s), { ADD_ATTR: ["target"] }).replaceAll("<a ", '<a target="_blank" rel="noopener" ');
+
+// ---------- map ----------
+const map = new maplibregl.Map({ container: "map", style: "https://tiles.openfreemap.org/styles/positron",
+  center: [14.5, 46.05], zoom: 5.2, attributionControl: { compact: true } });
+map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
+
+function clearMarkers() { while (markers.length) markers.pop().remove(); }
+function showFeatures(features) {
+  if (!features.length) return;
+  const bounds = new maplibregl.LngLatBounds();
+  for (const f of features) {
+    const el = document.createElement("div");
+    el.className = "pin" + (f.type === "origin" ? " origin" : "");
+    if (f.type === "destination") el.textContent = f.rank;
+    const links = f.links || {};
+    const html = f.type === "destination"
+      ? `<b>${esc(f.name)}</b>${f.country ? ` · ${esc(f.country)}` : ""}<br>${esc(f.kind || "")}` +
+        `${f.mode ? `<br>${esc(f.mode)} · ${f.travel_h} h` : ""}${f.price ? ` · ${esc(String(f.price))}${typeof f.price === "number" ? " EUR" : ""}` : ""}` +
+        `${f.weather ? `<br>${esc(f.weather)}` : ""}` +
+        `${links.stays_search ? `<br><a href="${encodeURI(links.stays_search)}" target="_blank" rel="noopener">${T[lang].stays}</a>` : ""}` +
+        `${links.outdoor_map ? ` · <a href="${encodeURI(links.outdoor_map)}" target="_blank" rel="noopener">${T[lang].outdoor}</a>` : ""}`
+      : `<b>${esc(f.name)}</b>`;
+    const m = new maplibregl.Marker({ element: el }).setLngLat([f.lon, f.lat])
+      .setPopup(new maplibregl.Popup({ offset: 18, maxWidth: "260px" }).setHTML(html)).addTo(map);
+    markers.push(m); bounds.extend([f.lon, f.lat]);
+  }
+  const narrow = window.innerWidth < 720;
+  map.fitBounds(bounds, { padding: narrow ? { top: 40, bottom: window.innerHeight * 0.6, left: 30, right: 30 }
+                                           : { top: 60, bottom: 60, left: 480, right: 60 }, maxZoom: 9, duration: 900 });
+}
+
+// ---------- the travel code (Python in the browser) ----------
+async function loadPython() {
+  const py = await loadPyodide({ indexURL: CONFIG.PYODIDE });
+  await py.loadPackage(["tzdata"]);
+  const zip = await (await fetch("./py.zip")).arrayBuffer();
+  py.unpackArchive(new Uint8Array(zip), "zip", { extractDir: "/home/pyodide/kam" });
+  py.runPython("import sys; sys.path.insert(0, '/home/pyodide/kam')");
+  return py.pyimport("kamapi");
+}
+const PY = { tool: async (b) => JSON.parse(await api.tool(JSON.stringify(b))),
+             answer: (b) => JSON.parse(api.answer(JSON.stringify(b))),
+             check: (b) => JSON.parse(api.check(JSON.stringify(b))) };
+
+// ---------- model ----------
+async function loadModel() {
+  if (!navigator.gpu) { $("modelStatus").textContent = T[lang].noGpu; return; }
+  if (CONFIG.HF_USER.startsWith("VPIŠI")) { $("modelStatus").textContent = "config.js: HF_USER is not filled in."; return; }
+  $("loadBtn").disabled = true; $("bar").hidden = false; $("modelStatus").textContent = T[lang].loading;
+  const m = { id: CONFIG.MODEL_REPO, url: `https://huggingface.co/${CONFIG.HF_USER}/${CONFIG.MODEL_REPO}`,
+              lib: CONFIG.MODEL_LIB, context: CONFIG.CONTEXT };
+  const appConfig = { model_list: [{ model: m.url, model_id: m.id, model_lib: m.lib,
+    overrides: { context_window_size: m.context, conv_config: { stop_token_ids: [248046, 248044] } } }] };
+  try {
+    engine = await webllm.CreateMLCEngine(m.id, { appConfig, initProgressCallback: (p) => {
+      $("barFill").style.width = `${Math.round((p.progress || 0) * 100)}%`;
+      $("modelStatus").textContent = `${T[lang].loading} ${Math.round((p.progress || 0) * 100)}%`;
+    } });
+    $("modelStatus").textContent = T[lang].ready; $("bar").hidden = true; $("loadBtn").hidden = true; $("go").disabled = false;
+  } catch (e) {
+    $("modelStatus").textContent = `${T[lang].error} ${e.message || e}`; $("loadBtn").disabled = false;
+  }
+}
+
+// render exactly as in training (tool-call arguments as objects)
+function render(msgs) {
+  const forTemplate = msgs.map((m) => m.tool_calls ? { ...m, tool_calls: m.tool_calls.map((tc) => ({ ...tc,
+    function: { ...tc.function, arguments: JSON.parse(tc.function.arguments || "{}") } })) } : m);
+  return tmpl.render({ messages: forTemplate, tools: cfg.tools, add_generation_prompt: true, enable_thinking: false });
+}
+
+// read tool calls like vLLM's qwen3_coder parser: <tool_call><function=NAME><parameter=KEY>VALUE</parameter>…
+function schemaOf(name) { return (cfg.tools.find((t) => t.function.name === name) || {}).function?.parameters?.properties || {}; }
+function convert(raw, schema) {
+  const types = schema?.type ? [schema.type] : (schema?.anyOf || []).map((s) => s.type);
+  if (types.includes("string") && types.length <= 2 && !types.some((t) => ["array", "object", "integer", "number", "boolean"].includes(t))) return raw;
+  try { return JSON.parse(raw); } catch { return raw; }
+}
+function parse(text) {
+  text = text.replace(/<think>[\s\S]*?<\/think>/g, "");
+  const calls = [];
+  const re = /<tool_call>\s*<function=([^>\n]+)>([\s\S]*?)<\/function>\s*<\/tool_call>/g;
+  let m;
+  while ((m = re.exec(text))) {
+    const name = m[1].trim(), props = schemaOf(name), args = {};
+    const pr = /<parameter=([^>\n]+)>\n?([\s\S]*?)\n?<\/parameter>/g;
+    let p;
+    while ((p = pr.exec(m[2]))) args[p[1].trim()] = convert(p[2], props[p[1].trim()]);
+    calls.push({ name, args });
+  }
+  return { content: text.replace(re, "").trim(), calls };
+}
+
+async function generate() {
+  const out = await engine.completions.create({ prompt: render(messages), max_tokens: 1800, temperature: 0, stop: ["<|im_end|>"] });
+  return out.choices[0].text || "";
+}
+
+// ---------- the agent loop (as agent/chat.py) ----------
+async function runTurn(userText) {
+  busy = true; $("go").disabled = true;
+  messages.push({ role: "user", content: userText });
+  addMsg("user", esc(userText));
+  let nudged = false, repaired = false;
+  const status = addMsg("status", T[lang].thinking);
+  try {
+    for (let step = 0; step < MAX_STEPS; step++) {
+      const { content, calls } = parse(await generate());
+      if (calls.length) {
+        const msg = { role: "assistant", content, tool_calls: calls.map((c) => ({ id: `call_${++callId}`, type: "function",
+          function: { name: c.name, arguments: JSON.stringify(c.args) } })) };
+        messages.push(msg);
+        const features = [];
+        for (const tc of msg.tool_calls) {
+          status.textContent = T[lang].tool[tc.function.name] || tc.function.name;
+          const r = await PY.tool({ name: tc.function.name, arguments: JSON.parse(tc.function.arguments), messages, today: cfg.today });
+          tc.function.arguments = JSON.stringify(r.arguments);
+          messages.push({ role: "tool", tool_call_id: tc.id, content: r.content });
+          features.push(...(r.features || []));
+        }
+        // the answer to tool results is written by code (the app's templates): the model only orchestrates
+        const ans = PY.answer({ messages, lang });
+        messages.push({ role: "assistant", content: ans.content });
+        const shown = ans.picked?.length ? features.filter((f) => f.type !== "destination" || ans.picked.includes(f.rank)) : features;
+        if (shown.some((f) => f.type === "destination")) clearMarkers();
+        showFeatures(shown);
+        status.remove();
+        addMsg("bot", md(ans.final));
+        return;
+      }
+      const chk = PY.check({ answer: content, messages });
+      if (chk.nudge && !nudged) {                      // a dated request answered without any tool
+        messages.push({ role: "assistant", content }, { role: "user", content: cfg.nudge }); nudged = true; continue;
+      }
+      if (chk.problems.length && !repaired) {         // one repair round, as in the app
+        messages.push({ role: "assistant", content },
+          { role: "user", content: cfg.repair.replace("{items}", chk.problems.map((p) => `- ${p}`).join("\n")) });
+        repaired = true; continue;
+      }
+      messages.push({ role: "assistant", content });
+      status.remove();
+      addMsg("bot", md(chk.final));
+      return;
+    }
+    status.remove(); addMsg("bot", esc("(stopped: too many tool steps)"));
+  } catch (e) {
+    status.remove(); addMsg("bot", `${T[lang].error} ${esc(String(e.message || e))}`);
+  } finally {
+    busy = false; $("go").disabled = !engine; $("ask").hidden = !engine;
+  }
+}
+
+// ---------- the form -> a message in the words the model learned ----------
+function dayText(iso) { const d = new Date(iso + "T12:00"); return lang === "sl" ? `${d.getDate()}. ${MONTHS.sl[d.getMonth()]}` : `${d.getDate()} ${MONTHS.en[d.getMonth()]}`; }
+function joinWords(ws) { return ws.length < 2 ? ws.join("") : ws.slice(0, -1).join(", ") + (lang === "sl" ? " in " : " and ") + ws.at(-1); }
+function formMessage() {
+  const origin = $("origin").value.trim(), s = $("start").value, e = $("end").value, n = +$("people").value || 1;
+  const ints = [...$("interests").querySelectorAll('[aria-pressed="true"]')].map((b) => INTERESTS[b.dataset.k][lang === "sl" ? 0 : 1]);
+  const wx = [...$("weather").querySelectorAll('[aria-pressed="true"]')].map((b) => WEATHER[b.dataset.k][lang === "sl" ? 2 : 3]);
+  const when = s === e ? (lang === "sl" ? dayText(s) : `on ${dayText(s)}`) : (lang === "sl" ? `od ${dayText(s)} do ${dayText(e)}` : `from ${dayText(s)} to ${dayText(e)}`);
+  let t;
+  if (lang === "sl") {
+    t = `${$("road").checked ? `Radi bi šli na potovanje z avtom iz kraja ${origin}` : `Čas imam ${when}, začnem v kraju ${origin}`}${$("road").checked ? ` ${when}` : ""}.`;
+    if (ints.length) t += ` Zanima me: ${joinWords(ints)}.`;
+    if (wx.length) t += ` Vreme: ${joinWords(wx)}.`;
+    if (n > 1) t += ` Nas je ${n}.`;
+  } else {
+    t = $("road").checked ? `We want a road trip from ${origin} ${when}.` : `I'm free ${when}, starting in ${origin}.`;
+    if (ints.length) t += ` I like ${joinWords(ints)}.`;
+    if (wx.length) t += ` Weather: ${joinWords(wx)}.`;
+    if (n > 1) t += ` There are ${n} of us.`;
+  }
+  return t;
+}
+
+// ---------- start ----------
+(async function main() {
+  const today = new Date(), iso = (d) => d.toISOString().slice(0, 10);
+  const sat = new Date(today); sat.setDate(today.getDate() + ((6 - today.getDay() + 7) % 7 || 7));
+  const sun = new Date(sat); sun.setDate(sat.getDate() + 1);
+  $("start").value = iso(sat); $("end").value = iso(sun); $("start").min = $("end").min = iso(today);
+  applyLang();
+  document.querySelectorAll(".lang button").forEach((b) => (b.onclick = () => { lang = b.dataset.lang; applyLang(); }));
+  $("modelStatus").textContent = T[lang].preparing;
+  try {
+    api = await loadPython();
+    cfg = JSON.parse(api.config("Ljubljana, Slovenia"));
+    tmpl = new Template(await (await fetch("./data/chat_template.jinja")).text());
+  } catch (e) {
+    $("modelStatus").textContent = `${T[lang].error} ${e.message || e}`; $("loadBtn").disabled = true; return;
+  }
+  $("modelStatus").textContent = T[lang].modelIdle;
+  if (!navigator.gpu) { $("modelStatus").textContent = T[lang].noGpu; $("loadBtn").disabled = true; }
+  $("loadBtn").onclick = loadModel;
+  $("form").onsubmit = (ev) => {
+    ev.preventDefault();
+    if (busy || !engine) return;
+    if ($("end").value < $("start").value) { toast(lang === "sl" ? "Konec mora biti po začetku." : "The end must be after the start."); return; }
+    messages = [{ role: "system", content: cfg.system }]; $("chat").innerHTML = ""; clearMarkers();
+    runTurn(formMessage());
+  };
+  $("ask").onsubmit = (ev) => {
+    ev.preventDefault();
+    const q = $("askInput").value.trim();
+    if (!q || busy || !engine) return;
+    if (!messages.length) messages = [{ role: "system", content: cfg.system }];
+    $("askInput").value = ""; runTurn(q);
+  };
+})();
