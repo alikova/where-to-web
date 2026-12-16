@@ -30,7 +30,11 @@ const T = {
       "transit__find_connections": "preverjam vozne rede …", "kiwi__search-flight": "iščem lete …",
       "travel__weather": "preverjam vreme …", "travel__best_time_to_visit": "preverjam podnebje …",
       "travel__plan_road_trip": "računam pot z avtom …" },
-    stays: "nastanitev", outdoor: "pohodniški zemljevid", error: "Nekaj je šlo narobe:",
+    useModel: "Iskanje iz obrazca vodi model (kot doslej)",
+    useModelHint: "Izklopljeno: koda poišče neposredno iz obrazca, brez prenosa modela; deluje tudi na telefonu. Za vprašanja v klepetu je potreben model.",
+    direct: "Poiskano neposredno s kodo iz obrazca (brez modela).",
+    needModel: "Za vprašanja v klepetu najprej naloži model zgoraj.", loadFirst: "Naloži model zgoraj ali izklopi stikalo »model vodi iskanje«.",
+    stays: "nastanitev", food: "restavracije", outdoor: "pohodniški zemljevid", error: "Nekaj je šlo narobe:",
   },
   en: {
     title: "Where to?", lead: "Tell me when you're free and what you like. A small model in your browser finds real options: flights, trains, roads, weather and places.",
@@ -45,7 +49,11 @@ const T = {
       "transit__find_connections": "checking timetables …", "kiwi__search-flight": "searching flights …",
       "travel__weather": "checking the weather …", "travel__best_time_to_visit": "checking the climate …",
       "travel__plan_road_trip": "planning the drive …" },
-    stays: "stays", outdoor: "outdoor map", error: "Something went wrong:",
+    useModel: "The model runs the form search (as before)",
+    useModelHint: "Off: the code searches straight from the form, without downloading the model; works on phones too. Questions in the chat need the model.",
+    direct: "Searched directly by the code from the form (without the model).",
+    needModel: "To ask questions in the chat, load the model above first.", loadFirst: "Load the model above, or switch off “the model runs the form search”.",
+    stays: "stays", food: "restaurants", outdoor: "outdoor map", error: "Something went wrong:",
   },
 };
 // interest key -> [sl label, en label]; weather value -> [sl label, en label, sl words, en words] (as in training)
@@ -117,8 +125,11 @@ function showFeatures(features) {
       ? `<b>${esc(f.name)}</b>${f.country ? ` · ${esc(f.country)}` : ""}<br>${esc(f.kind || "")}` +
         `${f.mode ? `<br>${esc(f.mode)} · ${f.travel_h} h` : ""}${f.price ? ` · ${esc(String(f.price))}${typeof f.price === "number" ? " EUR" : ""}` : ""}` +
         `${f.weather ? `<br>${esc(f.weather)}` : ""}` +
-        `${links.stays_search ? `<br><a href="${encodeURI(links.stays_search)}" target="_blank" rel="noopener">${T[lang].stays}</a>` : ""}` +
-        `${links.outdoor_map ? ` · <a href="${encodeURI(links.outdoor_map)}" target="_blank" rel="noopener">${T[lang].outdoor}</a>` : ""}`
+        // links are already URL-encoded by the Python side: only escape them for the attribute (encodeURI would
+        // encode the % signs again and break the Booking/Tripadvisor searches)
+        "<br>" + [["stays_search", T[lang].stays], ["restaurants", T[lang].food], ["outdoor_map", T[lang].outdoor]]
+          .filter(([k]) => /^https:\/\//.test(links[k] || ""))
+          .map(([k, label]) => `<a href="${esc(links[k])}" target="_blank" rel="noopener">${label}</a>`).join(" · ")
       : `<b>${esc(f.name)}</b>`;
     const m = new maplibregl.Marker({ element: el }).setLngLat([f.lon, f.lat])
       .setPopup(new maplibregl.Popup({ offset: 18, maxWidth: "260px" }).setHTML(html)).addTo(map);
@@ -156,7 +167,7 @@ async function loadModel() {
       $("barFill").style.width = `${Math.round((p.progress || 0) * 100)}%`;
       $("modelStatus").textContent = `${T[lang].loading} ${Math.round((p.progress || 0) * 100)}%`;
     } });
-    $("modelStatus").textContent = T[lang].ready; $("bar").hidden = true; $("loadBtn").hidden = true; $("go").disabled = false;
+    $("modelStatus").textContent = T[lang].ready; $("bar").hidden = true; $("loadBtn").hidden = true; updateGo();
   } catch (e) {
     $("modelStatus").textContent = `${T[lang].error} ${e.message || e}`; $("loadBtn").disabled = false;
   }
@@ -191,14 +202,71 @@ function parse(text) {
   return { content: text.replace(re, "").trim(), calls };
 }
 
+// what the model sees: the model only chooses the next tool, so results of earlier questions (already answered,
+// and the answers stay in the history) are shortened, and the oldest questions are dropped when the context fills
+const PROMPT_CHARS = 36000;            // ≈ 12k tokens of the 16k context, the rest for tool lists and the reply
+function forModel(msgs) {
+  const lastUser = msgs.map((m) => m.role).lastIndexOf("user");
+  let out = msgs.map((m, i) => (m.role === "tool" && i < lastUser && m.content.length > 400
+    ? { ...m, content: m.content.slice(0, 300) + " …[older result, already answered above]" } : m));
+  const size = (ms) => ms.reduce((n, m) => n + (m.content || "").length + JSON.stringify(m.tool_calls || "").length, 0);
+  while (size(out) > PROMPT_CHARS) {
+    const next = out.findIndex((m, i) => i > 1 && m.role === "user");
+    if (next < 0 || next >= out.map((m) => m.role).lastIndexOf("user")) break;
+    out = [out[0], ...out.slice(next)];
+  }
+  return out;
+}
+function localToday() { return new Date().toLocaleDateString("sv-SE"); }   // YYYY-MM-DD in the visitor's time zone
+
 async function generate() {
-  const out = await engine.completions.create({ prompt: render(messages), max_tokens: 1800, temperature: 0, stop: ["<|im_end|>"] });
+  const out = await engine.completions.create({ prompt: render(forModel(messages)), max_tokens: 1800, temperature: 0, stop: ["<|im_end|>"] });
   return out.choices[0].text || "";
+}
+
+// the answer to tool results is written by code (the app's templates): the model only orchestrates
+function showAnswer(features, status, note = "") {
+  const ans = PY.answer({ messages, lang });
+  messages.push({ role: "assistant", content: ans.content });
+  const shown = ans.picked?.length ? features.filter((f) => f.type !== "destination" || ans.picked.includes(f.rank)) : features;
+  if (shown.some((f) => f.type === "destination")) clearMarkers();
+  showFeatures(shown);
+  status.remove();
+  addMsg("bot", (note ? `<p class="muted small">${esc(note)}</p>` : "") + md(ans.final));
+}
+
+function updateGo() { $("go").disabled = busy || !api; }
+
+// ---------- the form without the model: its fields ARE the arguments of the first tool ----------
+function formArgs() {
+  const picked = (id) => [...$(id).querySelectorAll('[aria-pressed="true"]')].map((b) => b.dataset.k);
+  const n = +$("people").value || 1;
+  return { origin: $("origin").value.trim(), start: $("start").value, end: $("end").value, interests: picked("interests"),
+           weather: picked("weather"), ...(n > 1 ? { travellers: n } : {}), ...($("road").checked ? { road_trip: true } : {}) };
+}
+async function runDirect(userText) {
+  busy = true; updateGo();
+  messages.push({ role: "user", content: userText });
+  addMsg("user", esc(userText));
+  const status = addMsg("status", T[lang].tool["travel__discover_trips"]);
+  try {
+    // the same call the model would make, written into the history, so the model can continue the chat later
+    const tc = { id: `call_${++callId}`, type: "function", function: { name: "travel__discover_trips", arguments: JSON.stringify(formArgs()) } };
+    messages.push({ role: "assistant", content: "", tool_calls: [tc] });
+    const r = await PY.tool({ name: tc.function.name, arguments: JSON.parse(tc.function.arguments), messages, today: localToday() });
+    tc.function.arguments = JSON.stringify(r.arguments);
+    messages.push({ role: "tool", tool_call_id: tc.id, content: r.content });
+    showAnswer(r.features || [], status, T[lang].direct);
+  } catch (e) {
+    status.remove(); addMsg("bot", `${T[lang].error} ${esc(String(e.message || e))}`);
+  } finally {
+    busy = false; updateGo(); $("ask").hidden = false;
+  }
 }
 
 // ---------- the agent loop (as agent/chat.py) ----------
 async function runTurn(userText) {
-  busy = true; $("go").disabled = true;
+  busy = true; updateGo();
   messages.push({ role: "user", content: userText });
   addMsg("user", esc(userText));
   let nudged = false, repaired = false;
@@ -213,19 +281,12 @@ async function runTurn(userText) {
         const features = [];
         for (const tc of msg.tool_calls) {
           status.textContent = T[lang].tool[tc.function.name] || tc.function.name;
-          const r = await PY.tool({ name: tc.function.name, arguments: JSON.parse(tc.function.arguments), messages, today: cfg.today });
+          const r = await PY.tool({ name: tc.function.name, arguments: JSON.parse(tc.function.arguments), messages, today: localToday() });
           tc.function.arguments = JSON.stringify(r.arguments);
           messages.push({ role: "tool", tool_call_id: tc.id, content: r.content });
           features.push(...(r.features || []));
         }
-        // the answer to tool results is written by code (the app's templates): the model only orchestrates
-        const ans = PY.answer({ messages, lang });
-        messages.push({ role: "assistant", content: ans.content });
-        const shown = ans.picked?.length ? features.filter((f) => f.type !== "destination" || ans.picked.includes(f.rank)) : features;
-        if (shown.some((f) => f.type === "destination")) clearMarkers();
-        showFeatures(shown);
-        status.remove();
-        addMsg("bot", md(ans.final));
+        showAnswer(features, status);
         return;
       }
       const chk = PY.check({ answer: content, messages });
@@ -246,7 +307,7 @@ async function runTurn(userText) {
   } catch (e) {
     status.remove(); addMsg("bot", `${T[lang].error} ${esc(String(e.message || e))}`);
   } finally {
-    busy = false; $("go").disabled = !engine; $("ask").hidden = !engine;
+    busy = false; updateGo(); $("ask").hidden = false;
   }
 }
 
@@ -290,19 +351,26 @@ function formMessage() {
     $("modelStatus").textContent = `${T[lang].error} ${e.message || e}`; $("loadBtn").disabled = true; return;
   }
   $("modelStatus").textContent = T[lang].modelIdle;
-  if (!navigator.gpu) { $("modelStatus").textContent = T[lang].noGpu; $("loadBtn").disabled = true; }
+  if (!navigator.gpu) {                 // phones, Firefox, Safari: the form still works, without the model
+    $("modelStatus").textContent = T[lang].noGpu; $("loadBtn").disabled = true;
+    $("useModel").checked = false; $("useModel").disabled = true;
+  }
+  updateGo();
   $("loadBtn").onclick = loadModel;
   $("form").onsubmit = (ev) => {
     ev.preventDefault();
-    if (busy || !engine) return;
+    if (busy || !api) return;
+    const viaModel = $("useModel").checked;
+    if (viaModel && !engine) { toast(T[lang].loadFirst); return; }
     if ($("end").value < $("start").value) { toast(lang === "sl" ? "Konec mora biti po začetku." : "The end must be after the start."); return; }
     messages = [{ role: "system", content: cfg.system }]; $("chat").innerHTML = ""; clearMarkers();
-    runTurn(formMessage());
+    (viaModel ? runTurn : runDirect)(formMessage());
   };
   $("ask").onsubmit = (ev) => {
     ev.preventDefault();
     const q = $("askInput").value.trim();
-    if (!q || busy || !engine) return;
+    if (!q || busy) return;
+    if (!engine) { toast(T[lang].needModel); return; }
     if (!messages.length) messages = [{ role: "system", content: cfg.system }];
     $("askInput").value = ""; runTurn(q);
   };
