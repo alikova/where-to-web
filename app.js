@@ -9,6 +9,7 @@ import { Template } from "https://cdn.jsdelivr.net/npm/@huggingface/jinja@0.5.13
 import { marked } from "https://cdn.jsdelivr.net/npm/marked@18.3.0/+esm";
 import DOMPurify from "https://cdn.jsdelivr.net/npm/dompurify@3.5.0/+esm";
 import * as maplibregl from "https://cdn.jsdelivr.net/npm/maplibre-gl@6.19.0/dist/maplibre-gl.mjs";
+import mlcontour from "https://cdn.jsdelivr.net/npm/maplibre-contour@0.2.0/dist/index.mjs";
 import { loadPyodide } from "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pyodide.mjs";
 import { CONFIG } from "./config.js";
 
@@ -34,7 +35,7 @@ const T = {
     useModelHint: "Izklopljeno: koda poišče neposredno iz obrazca, brez prenosa modela; deluje tudi na telefonu. Za vprašanja v klepetu je potreben model.",
     direct: "Poiskano neposredno s kodo iz obrazca (brez modela).",
     needModel: "Za vprašanja v klepetu najprej naloži model zgoraj.", loadFirst: "Naloži model zgoraj ali izklopi stikalo »model vodi iskanje«.",
-    stays: "nastanitev", food: "restavracije", outdoor: "pohodniški zemljevid", error: "Nekaj je šlo narobe:",
+    height: "Nadmorska višina", highest: "najvišja točka ceste", there: "na cilju", stays: "nastanitev", food: "restavracije", outdoor: "pohodniški zemljevid", error: "Nekaj je šlo narobe:",
   },
   en: {
     title: "Where to?", lead: "Tell me when you're free and what you like. A small model in your browser finds real options: flights, trains, roads, weather and places.",
@@ -53,7 +54,7 @@ const T = {
     useModelHint: "Off: the code searches straight from the form, without downloading the model; works on phones too. Questions in the chat need the model.",
     direct: "Searched directly by the code from the form (without the model).",
     needModel: "To ask questions in the chat, load the model above first.", loadFirst: "Load the model above, or switch off “the model runs the form search”.",
-    stays: "stays", food: "restaurants", outdoor: "outdoor map", error: "Something went wrong:",
+    height: "Altitude", highest: "highest point of the road", there: "at the place", stays: "stays", food: "restaurants", outdoor: "outdoor map", error: "Something went wrong:",
   },
 };
 // interest key -> [sl label, en label]; weather value -> [sl label, en label, sl words, en words] (as in training)
@@ -113,6 +114,8 @@ const md = (s) => DOMPurify.sanitize(marked.parse(s), { ADD_ATTR: ["target"] }).
 const DEM = { type: "raster-dem", tiles: ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"],
   encoding: "terrarium", tileSize: 256, maxzoom: 14,
   attribution: '<a href="https://registry.opendata.aws/terrain-tiles/" target="_blank">Terrain Tiles (AWS / Mapzen)</a>' };
+const contours = new mlcontour.DemSource({ url: DEM.tiles[0], encoding: "terrarium", maxzoom: 13, worker: true });
+contours.setupMaplibre(maplibregl);
 const map = new maplibregl.Map({ container: "map", style: "https://tiles.openfreemap.org/styles/positron",
   center: [14.5, 46.05], zoom: 5.2, maxPitch: 70, attributionControl: { compact: true } });
 map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "top-right");
@@ -134,10 +137,28 @@ map.on("load", () => {
   }
   map.addSource("dem", DEM);
   map.addSource("dem3d", DEM);                  // a second source for 3D, as MapLibre recommends
+  // colour by height (lowlands clear, then green, tan, brown, rock grey, snow white) under the shading
+  map.addLayer({ id: "heights", type: "color-relief", source: "dem", paint: {
+    "color-relief-opacity": ["interpolate", ["linear"], ["zoom"], 5, 0.55, 12, 0.4],
+    "color-relief-color": ["interpolate", ["linear"], ["elevation"],
+      0, "rgba(0,0,0,0)", 300, "rgba(0,0,0,0)", 500, "#e4ecd3", 900, "#e9e3c4", 1300, "#dfcfa8",
+      1700, "#cdb38e", 2100, "#b9a89a", 2500, "#d9d6d2", 3000, "#ffffff"] } }, firstLabel);
   map.addLayer({ id: "relief", type: "hillshade", source: "dem", paint: {
-    "hillshade-exaggeration": ["interpolate", ["linear"], ["zoom"], 4, 0.55, 9, 0.4, 13, 0.3],
-    "hillshade-shadow-color": "#4b5f5c", "hillshade-highlight-color": "#ffffff",
-    "hillshade-accent-color": "#6f7f6a", "hillshade-illumination-direction": 315 } }, firstLabel);
+    "hillshade-exaggeration": ["interpolate", ["linear"], ["zoom"], 4, 0.75, 9, 0.6, 13, 0.45],
+    "hillshade-shadow-color": "#3e4f4c", "hillshade-highlight-color": "#ffffff",
+    "hillshade-accent-color": "#5f6f5a", "hillshade-illumination-direction": 315 } }, firstLabel);
+  // contour lines, computed in the browser from the same elevation tiles (maplibre-contour)
+  map.addSource("contours", { type: "vector", maxzoom: 15, tiles: [contours.contourProtocolUrl({
+    thresholds: { 9: [200, 1000], 10: [100, 500], 12: [50, 250], 14: [20, 100] }, elevationKey: "ele", levelKey: "level",
+    contourLayer: "contours" })] });
+  map.addLayer({ id: "contours", type: "line", source: "contours", "source-layer": "contours", minzoom: 9,
+    paint: { "line-color": "#8a6f4e", "line-opacity": ["case", [">", ["get", "level"], 0], 0.45, 0.22],
+             "line-width": ["case", [">", ["get", "level"], 0], 1, 0.5] } }, firstLabel);
+  map.addLayer({ id: "contour-labels", type: "symbol", source: "contours", "source-layer": "contours", minzoom: 10,
+    filter: [">", ["get", "level"], 0],
+    layout: { "symbol-placement": "line", "text-field": ["concat", ["number-format", ["get", "ele"], {}], " m"],
+              "text-font": ["Noto Sans Regular"], "text-size": 10, "symbol-spacing": 400 },
+    paint: { "text-color": "#7a5f40", "text-halo-color": "rgba(255,255,255,0.85)", "text-halo-width": 1.4 } });
   map.addSource("trails", { type: "raster", tileSize: 256, maxzoom: 17,
     tiles: ["https://tile.waymarkedtrails.org/hiking/{z}/{x}/{y}.png"],
     attribution: '<a href="https://hiking.waymarkedtrails.org" target="_blank">Waymarked Trails</a> (CC BY-SA)' });
@@ -154,10 +175,33 @@ map.on("load", () => {
       layout: { "line-cap": "round", "line-join": "round" },
       paint: { "line-color": ["get", "color"], "line-width": ["interpolate", ["linear"], ["zoom"], 5, 2.2, 12, 4.5],
                "line-opacity": ["case", ["get", "dim"], 0.28, 0.95], ...(dash ? { "line-dasharray": dash } : {}) } }, firstLabel);
+  // summits and passes with their height, from the OpenMapTiles data behind the base map (OSM natural=peak/saddle)
+  const peakText = (sign) => ["format", ["concat", sign, ["coalesce", ["get", "name"], ""]], {}, "\n", {},
+    ["concat", ["to-string", ["round", ["get", "ele"]]], " m"], { "font-scale": 0.85 }];
+  map.addLayer({ id: "peaks", type: "symbol", source: "openmaptiles", "source-layer": "mountain_peak", minzoom: 8,
+    filter: ["all", ["in", ["get", "class"], ["literal", ["peak", "volcano"]]], ["has", "ele"]],
+    layout: { "text-field": peakText("▲ "), "text-font": ["Noto Sans Bold"],
+              "text-size": ["interpolate", ["linear"], ["zoom"], 8, 10, 13, 12], "text-anchor": "top",
+              "symbol-sort-key": ["-", 0, ["get", "ele"]], "text-padding": 6 },
+    paint: { "text-color": "#4a3c2c", "text-halo-color": "rgba(255,255,255,0.9)", "text-halo-width": 1.5 } });
+  map.addLayer({ id: "passes", type: "symbol", source: "openmaptiles", "source-layer": "mountain_peak", minzoom: 8,
+    filter: ["all", ["==", ["get", "class"], "saddle"], ["has", "ele"], ["has", "name"]],
+    layout: { "text-field": peakText("◇ "), "text-font": ["Noto Sans Italic"],
+              "text-size": ["interpolate", ["linear"], ["zoom"], 8, 10, 13, 12], "text-anchor": "top",
+              "symbol-sort-key": ["-", 0, ["get", "ele"]], "text-padding": 6 },
+    paint: { "text-color": "#7b4f2a", "text-halo-color": "rgba(255,255,255,0.9)", "text-halo-width": 1.5 } });
+});
+
+// the height of any point you click
+map.on("click", async (e) => {
+  if (e.originalEvent.target.closest?.(".pin, .maplibregl-popup")) return;
+  const h = await heightAt(e.lngLat.lng, e.lngLat.lat, 13);   // the relief's own elevation tiles, ~15 m per pixel
+  if (h != null) new maplibregl.Popup({ closeButton: false, className: "ele-pop", offset: 6 }).setLngLat(e.lngLat)
+    .setHTML(`${T[lang].height} <b>~${Math.round(h)} m</b>`).addTo(map);
 });
 
 // ---------- the suggested routes: real roads (OSRM), real train/bus lines (Transitous), flights as arcs ----------
-let routeFeatures = [], routeRun = 0;
+let routeFeatures = [], routeRun = 0, popups = {};
 function decodePolyline(str, precision = 6) {            // Google's encoded polyline, as Transitous sends it
   const f = 10 ** precision, out = []; let i = 0, lat = 0, lon = 0;
   while (i < str.length) {
@@ -202,8 +246,60 @@ async function routeLegs(o, f) {
       coords: decodePolyline(l.legGeometry.points, l.legGeometry.precision ?? 6) }));
     return [{ leg: "flight", coords: arc(a, b, 8) }];  // no timetable found: a plain dashed line, not a made-up track
   }
-  const r = await getJSON(`https://router.project-osrm.org/route/v1/driving/${a.join(",")};${b.join(",")}?overview=full&geometries=geojson`);
-  return [{ leg: "ground", coords: r.routes[0].geometry.coordinates }];
+  const r = await getJSON(`https://router.project-osrm.org/route/v1/driving/${a.join(",")};${b.join(",")}?overview=full&geometries=geojson&steps=true`);
+  // points outside tunnels, to find the highest point of the road (a tunnel's DEM height is the mountain above it)
+  const open = r.routes[0].legs[0].steps.filter((s) => !TUNNEL.test(`${s.name || ""} ${s.ref || ""}`))
+    .flatMap((s) => s.geometry.coordinates);
+  return [{ leg: "ground", coords: r.routes[0].geometry.coordinates, open }];
+}
+const TUNNEL = /tunnel|tunel|predor|galleria|traforo|alagút/i;
+const km = (p, q) => 111.2 * Math.hypot(q[1] - p[1], (q[0] - p[0]) * Math.cos(p[1] * Math.PI / 180));
+// heights straight from the elevation tiles the relief is drawn from (Terrarium PNG: h = R*256 + G + B/256 - 32768);
+// no rate limit and already in the browser cache. Zoom 11 is ~55 m per pixel here, like a 90 m DEM.
+const demTiles = new Map();
+let decodePNG = async (url) => {                     // -> Uint8ClampedArray RGBA of 256x256 (Node tests replace it)
+  const img = await createImageBitmap(await (await fetch(url)).blob());
+  const c = new OffscreenCanvas(256, 256).getContext("2d", { willReadFrequently: true });
+  c.drawImage(img, 0, 0);
+  return c.getImageData(0, 0, 256, 256).data;
+};
+async function heightAt(lon, lat, z = 11) {
+  const n = 2 ** z, r = lat * Math.PI / 180;
+  const xt = (lon + 180) / 360 * n, yt = (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * n;
+  const x = Math.floor(xt), y = Math.floor(yt), key = `${z}/${x}/${y}`;
+  if (!demTiles.has(key)) demTiles.set(key, decodePNG(DEM.tiles[0].replace("{z}/{x}/{y}", key)).catch(() => null));
+  const px = await demTiles.get(key);
+  if (!px) return null;
+  const i = 4 * (Math.min(255, Math.floor((yt - y) * 256)) * 256 + Math.min(255, Math.floor((xt - x) * 256)));
+  return px[i] * 256 + px[i + 1] + px[i + 2] / 256 - 32768;
+}
+async function roadHeights(points) {
+  // the road's highest point, from a height every ~250 m. A height counts only if the road can reach it from the
+  // rest of the profile at <=15 % (+40 m for the DEM's coarseness): over a tunnel the mountain rises far steeper
+  // than any road, so the summit above the Karawanks tunnel is not taken for the road's height.
+  if (points.length < 2) return null;
+  const pts = [{ p: points[0], d: 0 }];
+  for (let i = 1, d = 0; i < points.length; i++) {
+    d += km(points[i - 1], points[i]);
+    if (d - pts.at(-1).d >= 0.25 || i === points.length - 1) pts.push({ p: points[i], d });
+  }
+  const h = await Promise.all(pts.map(({ p }) => heightAt(p[0], p[1])));
+  const ok = h.map((x) => x != null), G = 150, SLACK = 40;   // 150 m per km = 15 %
+  // fwd[i] = lowest h[j] + G*(d_i - d_j) over j < i; bwd likewise from the other end: O(n) instead of all pairs
+  const fwd = Array(h.length).fill(Infinity), bwd = Array(h.length).fill(Infinity);
+  for (let i = 1, best = Infinity; i < h.length; i++) {
+    if (ok[i - 1]) best = Math.min(best + G * (pts[i].d - pts[i - 1].d), h[i - 1]); else best += G * (pts[i].d - pts[i - 1].d);
+    fwd[i] = best;
+  }
+  for (let i = h.length - 2, best = Infinity; i >= 0; i--) {
+    if (ok[i + 1]) best = Math.min(best + G * (pts[i + 1].d - pts[i].d), h[i + 1]); else best += G * (pts[i + 1].d - pts[i].d);
+    bwd[i] = best;
+  }
+  let top = null;
+  for (let i = 0; i < h.length; i++)
+    if (ok[i] && h[i] <= Math.min(fwd[i], bwd[i]) + SLACK && (top === null || h[i] > top)) top = h[i];
+  const end = h.findLast((x) => x != null);
+  return top === null ? null : { top: Math.round(top), end: Math.round(end) };
 }
 function paintRoutes(active = null) {
   map.getSource("routes")?.setData({ type: "FeatureCollection",
@@ -223,10 +319,16 @@ async function drawRoutes(features) {
       properties: { rank: f.rank, color, leg: l.leg } });
     if (!map.getSource("routes")) await new Promise((ok) => map.once("load", ok));
     paintRoutes();
+    if (legs[0].open) {
+      const hgt = await roadHeights(legs[0].open).catch(() => null);
+      const p = popups[f.rank];
+      if (hgt && p && run === routeRun)
+        p.popup.setHTML(p.html + `<br><span class="muted">⛰ ${T[lang].highest} ~${hgt.top} m · ${T[lang].there} ~${hgt.end} m</span>`);
+    }
   }));
 }
 
-function clearMarkers() { while (markers.length) markers.pop().remove(); routeRun++; routeFeatures = []; paintRoutes(); }
+function clearMarkers() { while (markers.length) markers.pop().remove(); routeRun++; routeFeatures = []; popups = {}; paintRoutes(); }
 function showFeatures(features) {
   if (!features.length) return;
   const bounds = new maplibregl.LngLatBounds();
@@ -251,6 +353,7 @@ function showFeatures(features) {
       : `<b>${esc(f.name)}</b>`;
     const popup = new maplibregl.Popup({ offset: 18, maxWidth: "260px" }).setHTML(html);
     if (f.type === "destination") {           // an open pin brings its route forward and fades the others
+      popups[f.rank] = { popup, html };
       popup.on("open", () => paintRoutes(f.rank));
       popup.on("close", () => paintRoutes());
     }
