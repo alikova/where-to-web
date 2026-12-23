@@ -24,7 +24,7 @@ const T = {
     loading: "Nalagam model …", ready: "Model je pripravljen.", noGpu: "Ta brskalnik nima WebGPU. Uporabi Chrome ali Edge na računalniku.",
     from: "Od kod", start: "Od", end: "Do", interests: "Rad/a imam", weather: "Vreme, ki si ga želiš (neobvezno; če ti je vseeno, ne izberi ničesar)", people: "Oseb",
     road: "Potovanje z avtom", go: "Poišči možnosti", send: "Pošlji", askPh: "Še kaj? npr. »kako pridem tja z vlakom?«",
-    foot: "Vse teče na tvoji napravi; ničesar ne shranjujemo in ničesar ne rezerviramo. Podatki: OpenStreetMap, Wikidata, Wikivoyage, Open-Meteo, Transitous, OSRM, Kiwi.com. Zemljevid: OpenFreeMap.",
+    foot: "Vse teče na tvoji napravi; ničesar ne shranjujemo in ničesar ne rezerviramo. Podatki: OpenStreetMap, Wikidata, Wikivoyage, Open-Meteo, Transitous, OSRM, Kiwi.com. Zemljevid: OpenFreeMap, relief Terrain Tiles (AWS), poti Waymarked Trails.",
     thinking: "razmišljam …", tool: {
       "travel__discover_trips": "iščem izlete (leti, vlaki, ceste, vreme, zanimivosti) …",
       "transit__find_connections": "preverjam vozne rede …", "kiwi__search-flight": "iščem lete …",
@@ -43,7 +43,7 @@ const T = {
     loading: "Loading the model …", ready: "The model is ready.", noGpu: "This browser has no WebGPU. Please use Chrome or Edge on a computer.",
     from: "From", start: "From", end: "To", interests: "I like", weather: "Weather you'd like (optional; if you don't mind, choose nothing)", people: "People",
     road: "Road trip", go: "Find options", send: "Send", askPh: "Anything else? e.g. “how do I get there by train?”",
-    foot: "Everything runs on your device; nothing is stored and nothing is booked. Data: OpenStreetMap, Wikidata, Wikivoyage, Open-Meteo, Transitous, OSRM, Kiwi.com. Map: OpenFreeMap.",
+    foot: "Everything runs on your device; nothing is stored and nothing is booked. Data: OpenStreetMap, Wikidata, Wikivoyage, Open-Meteo, Transitous, OSRM, Kiwi.com. Map: OpenFreeMap, relief Terrain Tiles (AWS), trails Waymarked Trails.",
     thinking: "thinking …", tool: {
       "travel__discover_trips": "finding trips (flights, trains, roads, weather, places) …",
       "transit__find_connections": "checking timetables …", "kiwi__search-flight": "searching flights …",
@@ -108,18 +108,136 @@ const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">"
 const md = (s) => DOMPurify.sanitize(marked.parse(s), { ADD_ATTR: ["target"] }).replaceAll("<a ", '<a target="_blank" rel="noopener" ');
 
 // ---------- map ----------
+// a calm base (OpenFreeMap Positron) with relief from elevation tiles (AWS Terrain Tiles, free, no key),
+// marked hiking trails from Waymarked Trails once zoomed in, and an optional 3D view
+const DEM = { type: "raster-dem", tiles: ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"],
+  encoding: "terrarium", tileSize: 256, maxzoom: 14,
+  attribution: '<a href="https://registry.opendata.aws/terrain-tiles/" target="_blank">Terrain Tiles (AWS / Mapzen)</a>' };
 const map = new maplibregl.Map({ container: "map", style: "https://tiles.openfreemap.org/styles/positron",
-  center: [14.5, 46.05], zoom: 5.2, attributionControl: { compact: true } });
-map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
+  center: [14.5, 46.05], zoom: 5.2, maxPitch: 70, attributionControl: { compact: true } });
+map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "top-right");
+map.addControl(new maplibregl.TerrainControl({ source: "dem3d", exaggeration: 1.4 }), "top-right");
+const ROUTE_COLORS = ["#3f7f7b", "#c07a4a", "#6d6fa8", "#9b5f7d", "#5f8f4e", "#b0893a"];   // calm, tell-apart
+const dark = matchMedia("(prefers-color-scheme: dark)").matches;
 
-function clearMarkers() { while (markers.length) markers.pop().remove(); }
+map.on("load", () => {
+  const layers = map.getStyle().layers;
+  const firstLabel = layers.find((l) => l.type === "symbol")?.id;
+  // softer, warmer colours than plain Positron: water blue-grey, woods and parks faint green
+  for (const l of layers) {
+    try {
+      if (l.type === "fill" && /water/.test(l.id)) map.setPaintProperty(l.id, "fill-color", "#cddfe2");
+      else if (l.type === "fill" && /wood|forest|park|grass/.test(l.id)) {
+        map.setPaintProperty(l.id, "fill-color", "#dfe9da"); map.setPaintProperty(l.id, "fill-opacity", 0.75);
+      }
+    } catch { /* a layer this style version does not have */ }
+  }
+  map.addSource("dem", DEM);
+  map.addSource("dem3d", DEM);                  // a second source for 3D, as MapLibre recommends
+  map.addLayer({ id: "relief", type: "hillshade", source: "dem", paint: {
+    "hillshade-exaggeration": ["interpolate", ["linear"], ["zoom"], 4, 0.55, 9, 0.4, 13, 0.3],
+    "hillshade-shadow-color": "#4b5f5c", "hillshade-highlight-color": "#ffffff",
+    "hillshade-accent-color": "#6f7f6a", "hillshade-illumination-direction": 315 } }, firstLabel);
+  map.addSource("trails", { type: "raster", tileSize: 256, maxzoom: 17,
+    tiles: ["https://tile.waymarkedtrails.org/hiking/{z}/{x}/{y}.png"],
+    attribution: '<a href="https://hiking.waymarkedtrails.org" target="_blank">Waymarked Trails</a> (CC BY-SA)' });
+  map.addLayer({ id: "trails", type: "raster", source: "trails", minzoom: 9,
+    paint: { "raster-opacity": ["interpolate", ["linear"], ["zoom"], 9, 0.45, 12, 0.85] } }, firstLabel);
+  map.addSource("routes", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+  // a white casing under each line keeps it readable on the relief; walking parts dotted, flights dashed
+  map.addLayer({ id: "routes-casing", type: "line", source: "routes", filter: ["!=", ["get", "leg"], "walk"],
+    layout: { "line-cap": "round", "line-join": "round" },
+    paint: { "line-color": dark ? "#1b2321" : "#ffffff", "line-width": ["interpolate", ["linear"], ["zoom"], 5, 4, 12, 8],
+             "line-opacity": ["case", ["get", "dim"], 0.25, 0.9] } }, firstLabel);
+  for (const [id, leg, dash] of [["routes-ground", "ground", null], ["routes-flight", "flight", [2, 2]], ["routes-walk", "walk", [0.2, 2]]])
+    map.addLayer({ id, type: "line", source: "routes", filter: ["==", ["get", "leg"], leg],
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: { "line-color": ["get", "color"], "line-width": ["interpolate", ["linear"], ["zoom"], 5, 2.2, 12, 4.5],
+               "line-opacity": ["case", ["get", "dim"], 0.28, 0.95], ...(dash ? { "line-dasharray": dash } : {}) } }, firstLabel);
+});
+
+// ---------- the suggested routes: real roads (OSRM), real train/bus lines (Transitous), flights as arcs ----------
+let routeFeatures = [], routeRun = 0;
+function decodePolyline(str, precision = 6) {            // Google's encoded polyline, as Transitous sends it
+  const f = 10 ** precision, out = []; let i = 0, lat = 0, lon = 0;
+  while (i < str.length) {
+    for (const k of [0, 1]) {
+      let shift = 0, result = 0, b;
+      do { b = str.charCodeAt(i++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20);
+      const d = result & 1 ? ~(result >> 1) : result >> 1;
+      if (k === 0) lat += d; else lon += d;
+    }
+    out.push([lon / f, lat / f]);
+  }
+  return out;
+}
+function arc(a, b, n = 64) {                              // great circle, for flights
+  const r = Math.PI / 180, [l1, p1, l2, p2] = [a[0] * r, a[1] * r, b[0] * r, b[1] * r];
+  const d = 2 * Math.asin(Math.sqrt(Math.sin((p2 - p1) / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin((l2 - l1) / 2) ** 2));
+  if (!d) return [a, b];
+  return Array.from({ length: n + 1 }, (_, i) => {
+    const t = i / n, A = Math.sin((1 - t) * d) / Math.sin(d), B = Math.sin(t * d) / Math.sin(d);
+    const x = A * Math.cos(p1) * Math.cos(l1) + B * Math.cos(p2) * Math.cos(l2);
+    const y = A * Math.cos(p1) * Math.sin(l1) + B * Math.cos(p2) * Math.sin(l2), z = A * Math.sin(p1) + B * Math.sin(p2);
+    return [Math.atan2(y, x) / r, Math.atan2(z, Math.hypot(x, y)) / r];
+  });
+}
+async function getJSON(url) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
+  if (!r.ok) throw new Error(r.status);
+  return r.json();
+}
+async function routeLegs(o, f) {
+  const a = [o.lon, o.lat], b = [f.lon, f.lat];
+  if (f.mode === "flight") return [{ leg: "flight", coords: arc(a, b) }];
+  if (f.mode === "train/bus") {
+    // the day of the trip at 8:00; dates beyond the published timetables use the same weekday next week
+    const day = new Date(`${f.start || localToday()}T08:00:00`);
+    while (day - Date.now() > 14 * 864e5) day.setDate(day.getDate() - 7);   // ends 7–14 days ahead, same weekday
+    const q = new URLSearchParams({ fromPlace: `${o.lat},${o.lon}`, toPlace: `${f.lat},${f.lon}`, time: day.toISOString(),
+      transitModes: "RAIL,HIGHSPEED_RAIL,LONG_DISTANCE,NIGHT_RAIL,REGIONAL_RAIL,REGIONAL_FAST_RAIL,COACH,BUS", maxTransfers: "3" });
+    const its = (await getJSON(`https://api.transitous.org/api/v5/plan?${q}`)).itineraries || [];
+    const it = its.reduce((x, y) => (!x || y.duration < x.duration ? y : x), null);   // the quickest, not the first
+    if (it) return it.legs.map((l) => ({ leg: l.mode === "WALK" ? "walk" : "ground",
+      coords: decodePolyline(l.legGeometry.points, l.legGeometry.precision ?? 6) }));
+    return [{ leg: "flight", coords: arc(a, b, 8) }];  // no timetable found: a plain dashed line, not a made-up track
+  }
+  const r = await getJSON(`https://router.project-osrm.org/route/v1/driving/${a.join(",")};${b.join(",")}?overview=full&geometries=geojson`);
+  return [{ leg: "ground", coords: r.routes[0].geometry.coordinates }];
+}
+function paintRoutes(active = null) {
+  map.getSource("routes")?.setData({ type: "FeatureCollection",
+    features: routeFeatures.map((x) => ({ ...x, properties: { ...x.properties, dim: active !== null && x.properties.rank !== active } })) });
+}
+async function drawRoutes(features) {
+  const run = ++routeRun, o = features.find((f) => f.type === "origin");
+  routeFeatures = []; paintRoutes();
+  if (!o) return;
+  const dests = features.filter((f) => f.type === "destination");
+  await Promise.all(dests.map(async (f) => {
+    let legs;
+    try { legs = await routeLegs(o, f); } catch { legs = [{ leg: "flight", coords: arc([o.lon, o.lat], [f.lon, f.lat], 8) }]; }
+    if (run !== routeRun) return;                         // a newer answer is already on the map
+    const color = ROUTE_COLORS[(f.rank - 1) % ROUTE_COLORS.length];
+    for (const l of legs) routeFeatures.push({ type: "Feature", geometry: { type: "LineString", coordinates: l.coords },
+      properties: { rank: f.rank, color, leg: l.leg } });
+    if (!map.getSource("routes")) await new Promise((ok) => map.once("load", ok));
+    paintRoutes();
+  }));
+}
+
+function clearMarkers() { while (markers.length) markers.pop().remove(); routeRun++; routeFeatures = []; paintRoutes(); }
 function showFeatures(features) {
   if (!features.length) return;
   const bounds = new maplibregl.LngLatBounds();
+  if (features.some((f) => f.type === "destination")) drawRoutes(features);
   for (const f of features) {
     const el = document.createElement("div");
     el.className = "pin" + (f.type === "origin" ? " origin" : "");
-    if (f.type === "destination") el.textContent = f.rank;
+    if (f.type === "destination") {
+      el.textContent = f.rank;
+      el.style.background = ROUTE_COLORS[(f.rank - 1) % ROUTE_COLORS.length];   // pin and its route share a colour
+    }
     const links = f.links || {};
     const html = f.type === "destination"
       ? `<b>${esc(f.name)}</b>${f.country ? ` · ${esc(f.country)}` : ""}<br>${esc(f.kind || "")}` +
@@ -131,8 +249,12 @@ function showFeatures(features) {
           .filter(([k]) => /^https:\/\//.test(links[k] || ""))
           .map(([k, label]) => `<a href="${esc(links[k])}" target="_blank" rel="noopener">${label}</a>`).join(" · ")
       : `<b>${esc(f.name)}</b>`;
-    const m = new maplibregl.Marker({ element: el }).setLngLat([f.lon, f.lat])
-      .setPopup(new maplibregl.Popup({ offset: 18, maxWidth: "260px" }).setHTML(html)).addTo(map);
+    const popup = new maplibregl.Popup({ offset: 18, maxWidth: "260px" }).setHTML(html);
+    if (f.type === "destination") {           // an open pin brings its route forward and fades the others
+      popup.on("open", () => paintRoutes(f.rank));
+      popup.on("close", () => paintRoutes());
+    }
+    const m = new maplibregl.Marker({ element: el }).setLngLat([f.lon, f.lat]).setPopup(popup).addTo(map);
     markers.push(m); bounds.extend([f.lon, f.lat]);
   }
   const narrow = window.innerWidth < 720;
